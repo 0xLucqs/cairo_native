@@ -27,8 +27,8 @@ use melior::{
     helpers::{ArithBlockExt, BuiltinBlockExt, GepIndex, LlvmBlockExt},
     ir::{
         attribute::{DenseI64ArrayAttribute, IntegerAttribute},
-        r#type::IntegerType,
-        Block, BlockLike, Location, Value,
+        r#type::{IntegerType, TypeLike},
+        Block, BlockLike, Location, Type, Value, ValueLike,
     },
     Context,
 };
@@ -174,17 +174,70 @@ pub fn build_enum_value<'ctx, 'this>(
                 )?;
 
                 // Convert the enum from the concrete variant to the internal representation.
+                let generic_ty = type_info.build(context, helper, registry, metadata, enum_type)?;
                 entry.store(context, location, stack_ptr, val)?;
-                val = entry.load(
-                    context,
-                    location,
-                    stack_ptr,
-                    type_info.build(context, helper, registry, metadata, enum_type)?,
-                )?;
+                val = entry.load(context, location, stack_ptr, generic_ty)?;
+
+                // Write the tag again as a value. LLVM then removes the tag from the stack slot.
+                // If the tag stays in memory, LLVM keeps one slot for each enum value.
+                //
+                // The first member is as wide as the alignment of the enum. Do the write only if
+                // the payload starts after the first member. If not, the write erases payload
+                // bytes.
+                let tag_bits = variant_tys.len().next_power_of_two().trailing_zeros();
+                let payload_offset = crate::utils::get_integer_layout(tag_bits)
+                    .extend(payload_type_info.layout(registry)?)?
+                    .1;
+                if payload_type_info.is_zst(registry)? || payload_offset >= layout.align() {
+                    let tag_val = entry.const_int_from_type(
+                        context,
+                        location,
+                        variant_index,
+                        generic_tag_type(generic_ty),
+                    )?;
+                    val = entry.insert_value(context, location, val, tag_val, 0)?;
+                }
             };
 
             val
         }
+    })
+}
+
+/// Return the type of the first member of the internal representation of an enum.
+///
+/// The first member holds the tag. The member is as wide as the alignment of the enum, so it
+/// can be wider than the tag.
+fn generic_tag_type<'ctx>(generic_ty: Type<'ctx>) -> Type<'ctx> {
+    // SAFETY: The internal representation of an enum with two or more variants is an LLVM struct
+    // with two members.
+    unsafe {
+        Type::from_raw(mlir_sys::mlirLLVMStructTypeGetElementType(
+            generic_ty.to_raw(),
+            0,
+        ))
+    }
+}
+
+/// Read the tag of an enum from its internal representation.
+///
+/// The function reads the tag from the value, not from a stack slot. If the tag stays in memory,
+/// LLVM keeps one slot for each enum value. The high bits of the first member are not part of
+/// the tag, so the function removes them.
+fn extract_generic_tag<'ctx, 'this>(
+    context: &'ctx Context,
+    block: &'this Block<'ctx>,
+    location: Location<'ctx>,
+    value: Value<'ctx, 'this>,
+    tag_ty: Type<'ctx>,
+) -> Result<Value<'ctx, 'this>> {
+    let generic_tag_ty = generic_tag_type(value.r#type());
+    let tag_val = block.extract_value(context, location, value, generic_tag_ty, 0)?;
+
+    Ok(if generic_tag_ty == tag_ty {
+        tag_val
+    } else {
+        block.trunci(tag_val, tag_ty, location)?
     })
 }
 
@@ -314,7 +367,7 @@ pub fn build_match<'ctx, 'this>(
                     layout.align(),
                 )?;
                 entry.store(context, location, stack_ptr, entry.arg(0)?)?;
-                let tag_val = entry.load(context, location, stack_ptr, tag_ty)?;
+                let tag_val = extract_generic_tag(context, entry, location, entry.arg(0)?, tag_ty)?;
 
                 (Some(stack_ptr), tag_val)
             } else {
@@ -475,7 +528,7 @@ pub fn build_snapshot_match<'ctx, 'this>(
                     layout.align(),
                 )?;
                 entry.store(context, location, stack_ptr, entry.arg(0)?)?;
-                let tag_val = entry.load(context, location, stack_ptr, tag_ty)?;
+                let tag_val = extract_generic_tag(context, entry, location, entry.arg(0)?, tag_ty)?;
 
                 (Some(stack_ptr), tag_val)
             } else {
