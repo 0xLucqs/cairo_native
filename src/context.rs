@@ -2,7 +2,9 @@ use crate::{
     clone_option_mut,
     error::{panic::ToNativeAssertError, Error},
     ffi::{get_data_layout_rep, get_target_triple},
-    metadata::{gas::GasMetadata, runtime_bindings::RuntimeBindingsMeta, MetadataStorage},
+    metadata::{
+        gas::GasMetadata, runtime_bindings::RuntimeBindingsMeta, ExportedFunctions, MetadataStorage,
+    },
     module::NativeModule,
     native_assert,
     statistics::Statistics,
@@ -72,6 +74,31 @@ impl NativeContext {
         ignore_debug_names: bool,
         gas_metadata_config: Option<MetadataComputationConfig>,
         stats: Option<&mut Statistics>,
+    ) -> Result<NativeModule<'_>, Error> {
+        self.compile_with_exports(
+            program,
+            ignore_debug_names,
+            gas_metadata_config,
+            stats,
+            None,
+        )
+    }
+
+    /// Compiles a sierra program like [`compile`](Self::compile), with a restricted set of
+    /// callable functions.
+    ///
+    /// ## Exports
+    ///
+    /// If `exported_functions` is `Some`, only the listed Sierra function ids are callable from
+    /// outside the module. The executors cannot find the other functions. This reduces the
+    /// compilation time and the size of the output.
+    pub fn compile_with_exports(
+        &'_ self,
+        program: &Program,
+        ignore_debug_names: bool,
+        gas_metadata_config: Option<MetadataComputationConfig>,
+        stats: Option<&mut Statistics>,
+        exported_functions: Option<ExportedFunctions>,
     ) -> Result<NativeModule<'_>, Error> {
         static INITIALIZED: OnceLock<()> = OnceLock::new();
         INITIALIZED.get_or_init(|| unsafe {
@@ -167,6 +194,9 @@ impl NativeContext {
         // Unwrapping here is not necessary since the insertion will only fail if there was
         // already some metadata of the same type.
         metadata.insert(gas_metadata);
+        if let Some(exported_functions) = exported_functions {
+            metadata.insert(exported_functions);
+        }
 
         #[cfg(feature = "with-libfunc-profiling")]
         metadata.insert(crate::metadata::profiler::ProfilerMeta::new());
