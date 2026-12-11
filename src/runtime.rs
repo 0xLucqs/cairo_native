@@ -12,6 +12,7 @@ use cairo_lang_sierra_gas::core_libfunc_cost::{
 use itertools::Itertools;
 use lambdaworks_math::field::fields::mersenne31::extensions::Degree4ExtensionField;
 use lazy_static::lazy_static;
+use num_bigint::BigUint;
 use num_traits::{ToPrimitive, Zero};
 use rand::Rng;
 use starknet_curve::curve_params::BETA;
@@ -60,6 +61,42 @@ lazy_static! {
     .unwrap();
     pub static ref DICT_GAS_REFUND_PER_ACCESS: u64 =
         (DICT_SQUASH_UNIQUE_KEY_COST.cost() - DICT_SQUASH_REPEATED_ACCESS_COST.cost()) as u64;
+}
+
+/// Compute the quotient and the remainder of two unsigned integers of `len` bytes.
+///
+/// ## Arguments
+///
+/// The four pointers reference little-endian buffers of `len` bytes. The buffers of the results
+/// can be the buffers of the operands.
+///
+/// ## Why this function exists
+///
+/// LLVM has no division for integers wider than 128 bits. LLVM expands the division into a loop
+/// that computes one bit per iteration, and expands the remainder into a second loop.
+///
+/// ## Safety
+///
+/// The pointers must be valid for `len` bytes. The divisor must not be zero.
+pub unsafe extern "C" fn cairo_native__uint_div_rem(
+    quotient: *mut u8,
+    remainder: *mut u8,
+    dividend: *const u8,
+    divisor: *const u8,
+    len: u64,
+) {
+    let len = len as usize;
+    let lhs = BigUint::from_bytes_le(std::slice::from_raw_parts(dividend, len));
+    let rhs = BigUint::from_bytes_le(std::slice::from_raw_parts(divisor, len));
+
+    let (q, r) = num_integer::Integer::div_rem(&lhs, &rhs);
+
+    for (dst, value) in [(quotient, q), (remainder, r)] {
+        let bytes = value.to_bytes_le();
+        let dst = std::slice::from_raw_parts_mut(dst, len);
+        dst[..bytes.len()].copy_from_slice(&bytes);
+        dst[bytes.len()..].fill(0);
+    }
 }
 
 /// Based on `cairo-lang-runner`'s implementation.

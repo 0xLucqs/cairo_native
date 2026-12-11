@@ -50,6 +50,7 @@ enum RuntimeBinding {
     U31ExtendedEuclideanAlgorithm,
     U252ExtendedEuclideanAlgorithm,
     U384ExtendedEuclideanAlgorithm,
+    UintDivRem,
     CircuitArithOperation,
     DictIntoEntries,
     QM31Add,
@@ -89,6 +90,7 @@ impl RuntimeBinding {
             RuntimeBinding::U384ExtendedEuclideanAlgorithm => {
                 "cairo_native__u384_extended_euclidean_algorithm"
             }
+            RuntimeBinding::UintDivRem => "cairo_native__uint_div_rem",
             RuntimeBinding::CircuitArithOperation => "cairo_native__circuit_arith_operation",
             RuntimeBinding::DictIntoEntries => "cairo_native__dict_into_entries",
             RuntimeBinding::QM31Add => "cairo_native__libfunc__qm31__qm31_add",
@@ -164,6 +166,7 @@ impl RuntimeBinding {
             | RuntimeBinding::U252ExtendedEuclideanAlgorithm
             | RuntimeBinding::U384ExtendedEuclideanAlgorithm => return None,
             RuntimeBinding::CircuitArithOperation => return None,
+            RuntimeBinding::UintDivRem => crate::runtime::cairo_native__uint_div_rem as *const (),
             RuntimeBinding::ArenaAlloc => crate::runtime::cairo_native__arena_alloc as *const (),
             #[cfg(feature = "with-cheatcode")]
             RuntimeBinding::VtableCheatcode => {
@@ -413,6 +416,33 @@ impl RuntimeBindingsMeta {
                 .add_results(&[return_type])
                 .build()?,
         )?)
+    }
+
+    /// Register if necessary, then invoke `cairo_native__uint_div_rem`.
+    ///
+    /// The function divides two unsigned integers of `len` bytes. The pointers reference
+    /// little-endian buffers of `len` bytes: quotient, remainder, dividend and divisor.
+    pub fn uint_div_rem<'c, 'a>(
+        &mut self,
+        context: &'c Context,
+        module: &Module,
+        block: &'a Block<'c>,
+        [quotient_ptr, remainder_ptr, dividend_ptr, divisor_ptr]: [Value<'c, '_>; 4],
+        len: Value<'c, '_>,
+        location: Location<'c>,
+    ) -> Result<OperationRef<'c, 'a>>
+    where
+        'c: 'a,
+    {
+        let function =
+            self.build_function(context, module, block, location, RuntimeBinding::UintDivRem)?;
+
+        Ok(block.append_operation(
+            OperationBuilder::new("llvm.call", location)
+                .add_operands(&[function])
+                .add_operands(&[quotient_ptr, remainder_ptr, dividend_ptr, divisor_ptr, len])
+                .build()?,
+        ))
     }
 
     /// Register if necessary, then invoke the `debug::print()` function.
@@ -1015,6 +1045,7 @@ pub fn setup_runtime(find_symbol_ptr: impl Fn(&str) -> Option<*mut c_void>) {
         RuntimeBinding::QM31Mul,
         RuntimeBinding::QM31Div,
         RuntimeBinding::ArenaAlloc,
+        RuntimeBinding::UintDivRem,
         #[cfg(feature = "with-cheatcode")]
         RuntimeBinding::VtableCheatcode,
     ] {
