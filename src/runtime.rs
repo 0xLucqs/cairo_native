@@ -1,6 +1,7 @@
 #![allow(non_snake_case)]
 
 use crate::{
+    pedersen_cache,
     starknet::{ArrayAbi, Felt252Abi},
     utils::{blake_utils, BuiltinCosts},
 };
@@ -125,7 +126,11 @@ pub unsafe extern "C" fn cairo_native__libfunc__pedersen(
     let rhs = Felt::from_bytes_le(&rhs);
 
     // Compute pedersen hash and copy the result into `dst`.
-    let res = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+    let res = pedersen_cache::get(lhs, rhs).unwrap_or_else(|| {
+        let result = starknet_types_core::hash::Pedersen::hash(&lhs, &rhs);
+        pedersen_cache::insert(lhs, rhs, result);
+        result
+    });
     *dst = res.to_bytes_le();
 }
 

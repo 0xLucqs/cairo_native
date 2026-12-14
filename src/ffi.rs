@@ -295,7 +295,7 @@ pub fn object_to_shared_lib(
                 "-dynamic".into(),
                 "-dylib".into(),
                 "-L/usr/local/lib".into(),
-                "-L/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/lib".into(),
+                Cow::from(format!("-L{}/usr/lib", macos_toolchain::get().sdk_path)),
             ];
 
             args.extend([
@@ -331,6 +331,9 @@ pub fn object_to_shared_lib(
         }
     };
 
+    #[cfg(target_os = "macos")]
+    let mut linker = std::process::Command::new(&macos_toolchain::get().linker);
+    #[cfg(not(target_os = "macos"))]
     let mut linker = std::process::Command::new("ld");
 
     let pre_linking_instant = Instant::now();
@@ -345,6 +348,74 @@ pub fn object_to_shared_lib(
     } else {
         let msg = String::from_utf8_lossy(&proc.stderr);
         Err(Error::LinkError(msg.to_string()))
+    }
+}
+
+/// Perseverance local change (#686): the macOS linker and SDK that link native artifacts.
+///
+/// Upstream invoked plain `ld` (whatever `/usr/bin/ld` resolves to through `xcode-select`) with
+/// a hard-coded Command Line Tools SDK library path. When the selected developer directory is
+/// Xcode and the Command Line Tools are newer, Xcode's `ld` cannot read the CLT SDK's `.tbd`
+/// stubs (`ld: tapi error: malformed file ... unknown architecture arm64e.x1`), so every native
+/// compilation failed. Both are now resolved from one developer directory: the linker with
+/// `xcrun -f ld` and the SDK with `xcrun --show-sdk-path`, both honouring `DEVELOPER_DIR` and
+/// `xcode-select`. `SDKROOT` is removed from both queries: `xcrun` would take the SDK from it
+/// while still taking `ld` from the developer directory, which is the mismatch above. If either
+/// query fails, both upstream values are used, never one resolved value with one fallback.
+/// Linux and other targets are unchanged.
+/// Public (hidden) so the embedding node can test the resolution on its hosts.
+#[doc(hidden)]
+pub mod macos_toolchain {
+    use std::{process::Command, sync::OnceLock};
+
+    /// Upstream's linker program.
+    pub const FALLBACK_LINKER: &str = "ld";
+    /// Upstream's SDK root (its library path was `<this>/usr/lib`).
+    pub const FALLBACK_SDK_PATH: &str = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk";
+
+    /// The linker program and SDK root used to link a native artifact.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Toolchain {
+        pub linker: String,
+        pub sdk_path: String,
+    }
+
+    /// Resolves the toolchain from an `xcrun` query function.
+    ///
+    /// `xcrun(args)` returns the trimmed standard output of a successful `xcrun` run, or `None`.
+    /// Both answers are used together or not at all.
+    pub fn resolve(xcrun: impl Fn(&[&str]) -> Option<String>) -> Toolchain {
+        let query = |args: &[&str]| xcrun(args).filter(|answer| !answer.is_empty());
+        match (query(&["-f", "ld"]), query(&["--show-sdk-path"])) {
+            (Some(linker), Some(sdk_path)) => Toolchain { linker, sdk_path },
+            _ => Toolchain {
+                linker: FALLBACK_LINKER.to_owned(),
+                sdk_path: FALLBACK_SDK_PATH.to_owned(),
+            },
+        }
+    }
+
+    /// An `xcrun` invocation without `SDKROOT`, so its answers come from one developer directory.
+    pub fn xcrun_command(args: &[&str]) -> Command {
+        let mut command = Command::new("xcrun");
+        command.args(args).env_remove("SDKROOT");
+        command
+    }
+
+    /// Runs [`xcrun_command`] and returns its trimmed standard output if it succeeded.
+    pub fn run_xcrun(args: &[&str]) -> Option<String> {
+        let output = xcrun_command(args).output().ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(output.stdout).ok()?;
+        Some(text.trim().to_owned())
+    }
+
+    /// The process's toolchain, resolved once on first use.
+    pub fn get() -> &'static Toolchain {
+        static TOOLCHAIN: OnceLock<Toolchain> = OnceLock::new();
+        TOOLCHAIN.get_or_init(|| resolve(run_xcrun))
     }
 }
 

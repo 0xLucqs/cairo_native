@@ -11,6 +11,10 @@
 pub use self::{
     compiler::compile,
     ffi::{module_to_object, object_to_shared_lib, OptLevel},
+    pedersen_cache::{
+        configure_pedersen_cache, pedersen_cache_metrics, PedersenCacheConfig,
+        PedersenCacheMetrics, DEFAULT_PEDERSEN_CACHE_CAPACITY,
+    },
     runtime::FormattedItem,
     values::Value,
 };
@@ -25,9 +29,13 @@ pub mod error;
 pub mod execution_result;
 pub mod executor;
 mod ffi;
+/// Perseverance local change (#686): macOS linker and SDK resolution, exposed for host tests.
+#[doc(hidden)]
+pub use ffi::macos_toolchain;
 mod libfuncs;
 pub mod metadata;
 pub mod module;
+mod pedersen_cache;
 mod runtime;
 pub mod starknet;
 pub mod starknet_stub;
