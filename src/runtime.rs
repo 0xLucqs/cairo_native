@@ -21,7 +21,6 @@ use starknet_curve::curve_params::{
 use starknet_types_core::{
     curve::{AffinePoint, ProjectivePoint},
     felt::Felt,
-    hash::StarkHash,
     qm31::QM31,
 };
 use std::vec::IntoIter;
@@ -1271,6 +1270,7 @@ pub fn as_cairo_short_string_ex(value: &Felt, length: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use starknet_types_core::hash::StarkHash;
     proptest::proptest! {
         /// The table-based hash must agree with the reference hash.
         #[test]
