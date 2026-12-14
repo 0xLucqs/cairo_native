@@ -22,6 +22,7 @@ use starknet_types_core::{
     hash::StarkHash,
     qm31::QM31,
 };
+use std::vec::IntoIter;
 use std::{
     alloc::Layout,
     cell::{Cell, RefCell},
@@ -33,7 +34,6 @@ use std::{
     os::fd::FromRawFd,
     ptr::{self, null_mut},
 };
-use std::{ops::Mul, vec::IntoIter};
 
 // Thread-local handle to the per-execution arena (boxes, nullables, arrays).
 thread_local! {
@@ -719,6 +719,46 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_state_add(
     state_ptr[1] = state.y().to_bytes_le();
 }
 
+/// The number of scalar bits that [`ec_scalar_mul`] handles in one step.
+const EC_SCALAR_MUL_WINDOW_BITS: usize = 4;
+
+/// Multiply a point of the STARK curve by a scalar.
+///
+/// ## Algorithm
+///
+/// The function handles 4 bits of the scalar in one step, with a table of the first 15
+/// multiples of the point. The function does the same number of doublings as the binary method,
+/// but approximately half of the additions.
+fn ec_scalar_mul(point: &ProjectivePoint, scalar: &Felt) -> ProjectivePoint {
+    // `multiples[i] == i * point`.
+    let mut multiples = vec![ProjectivePoint::identity(), point.clone()];
+    for i in 2..(1 << EC_SCALAR_MUL_WINDOW_BITS) {
+        multiples.push(if i % 2 == 0 {
+            multiples[i / 2].double()
+        } else {
+            &multiples[i - 1] + point
+        });
+    }
+
+    let mut result = ProjectivePoint::identity();
+    // Do not double the identity point. The leading digits of a small scalar are 0.
+    let mut is_identity = true;
+    for byte in scalar.to_bytes_be() {
+        for digit in [byte >> EC_SCALAR_MUL_WINDOW_BITS, byte & 0x0F] {
+            if !is_identity {
+                for _ in 0..EC_SCALAR_MUL_WINDOW_BITS {
+                    result = result.double();
+                }
+            }
+            if digit != 0 {
+                result += &multiples[digit as usize];
+                is_identity = false;
+            }
+        }
+    }
+    result
+}
+
 /// Compute `ec_state_add_mul(state, scalar, point)` and store the state back.
 ///
 /// # Panics
@@ -755,7 +795,7 @@ pub unsafe extern "C" fn cairo_native__libfunc__ec__ec_state_add_mul(
     );
     let scalar = Felt::from_bytes_le(&scalar_ptr);
 
-    state += &point.mul(scalar);
+    state += &ec_scalar_mul(&point, &scalar);
     let state = state.to_affine().unwrap();
 
     state_ptr[0] = state.x().to_bytes_le();
@@ -1126,6 +1166,30 @@ pub fn as_cairo_short_string_ex(value: &Felt, length: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    proptest::proptest! {
+        /// The windowed multiplication must give the same point as the reference multiplication.
+        #[test]
+        fn ec_scalar_mul_matches_reference(
+            scalar_bytes in proptest::prelude::any::<[u8; 32]>(),
+            point_scalar in 1u64..,
+            small in proptest::prelude::any::<bool>(),
+        ) {
+            let generator = AffinePoint::generator();
+            let generator = ProjectivePoint::from_affine_unchecked(generator.x(), generator.y());
+            let point = &generator * Felt::from(point_scalar);
+            let scalar = if small {
+                Felt::from(scalar_bytes[0] as u64)
+            } else {
+                Felt::from_bytes_le(&scalar_bytes)
+            };
+
+            let expected = (&point * scalar).to_affine().ok();
+            let actual = ec_scalar_mul(&point, &scalar).to_affine().ok();
+            println!("scalar = {scalar:#x}, expected = {expected:?}, actual = {actual:?}");
+            proptest::prop_assert_eq!(actual, expected);
+        }
+    }
+
     proptest::proptest! {
         /// The fast square root must agree with the reference square root, up to the sign.
         #[test]
