@@ -600,8 +600,17 @@ fn compile_func(
                         }
                     }
 
+                    let vm_costs = crate::libfuncs::VmCostEmitter::new(
+                        context,
+                        module,
+                        metadata,
+                        statement_idx.0,
+                        location,
+                    )?;
+
                     #[allow(unused_mut)]
                     let mut helper = LibfuncHelper {
+                        vm_costs,
                         module,
                         init_block: &pre_entry_block,
                         builtin_costs_ptr: &builtin_costs_ptr,
@@ -740,6 +749,24 @@ fn compile_func(
                     let mut values = state.take_vars(var_ids.iter())?;
 
                     let mut block = *block;
+
+                    // A deferred return statement is compiled again later. Add the cost only in
+                    // the compilation that emits the statement. In a tail-recursive function the
+                    // block runs one time for each recursion level, as the `ret` does in the VM.
+                    let is_deferred = is_recursive && tailrec_state.is_none();
+                    if !is_deferred {
+                        let vm_costs = crate::libfuncs::VmCostEmitter::new(
+                            context,
+                            module,
+                            metadata,
+                            statement_idx.0,
+                            location,
+                        )?;
+                        if let Some(vm_costs) = vm_costs {
+                            vm_costs.emit(&block, 0, location)?;
+                        }
+                    }
+
                     if is_recursive {
                         match tailrec_state {
                             None => {

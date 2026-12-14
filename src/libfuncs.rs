@@ -77,6 +77,9 @@ mod starknet;
 mod r#struct;
 mod uint256;
 mod uint512;
+mod vm_cost;
+
+pub use self::vm_cost::{VmCostEmitter, VM_COST_BITS};
 
 /// Generation of MLIR operations from their Sierra counterparts.
 ///
@@ -306,6 +309,10 @@ where
     pub branches: Vec<(&'this Block<'ctx>, Vec<BranchArg<'ctx, 'this>>)>,
     pub results: Vec<Vec<Cell<Option<Value<'ctx, 'this>>>>>,
 
+    /// Emitter of the VM resource cost of the statement. `None` when the contract has no VM
+    /// resource table or when every exit of the statement has no cost.
+    pub vm_costs: Option<VmCostEmitter<'ctx, 'this>>,
+
     #[cfg(feature = "with-libfunc-profiling")]
     // Since function calls don't get profiled, this field is optional
     pub profiler: Option<(
@@ -465,6 +472,8 @@ where
             location,
         )?;
 
+        self.emit_vm_cost(block, branch, location)?;
+
         block.append_operation(cf::br(successor, &destination_operands, location));
         Ok(())
     }
@@ -527,6 +536,8 @@ where
 
         #[cfg(feature = "with-libfunc-profiling")]
         self.push_profiler_frame(context, self.module, block, location)?;
+
+        self.emit_selected_vm_cost(block, condition, branches, location)?;
 
         block.append_operation(cf::cond_br(
             context,

@@ -7,6 +7,7 @@ use cairo_lang_sierra::program::Program;
 use cairo_lang_starknet_classes::compiler_version::VersionId;
 use cairo_lang_starknet_classes::contract_class::ContractClass;
 use cairo_native::executor::AotContractExecutor;
+use cairo_native::metadata::vm_resources::VmResourceTable;
 use clap::Parser;
 
 /// Given a Sierra file (as saved in Starknet's contract tree), extracts the sierra_program from
@@ -26,6 +27,11 @@ struct Args {
     #[arg(long)]
     /// Output path for compilation statistics
     stats: Option<PathBuf>,
+
+    /// Make each call report the step count and the memory hole count of the Cairo VM.
+    /// If the contract has no fixed VM cost, the output has no counters.
+    #[arg(long)]
+    vm_resources: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -34,19 +40,46 @@ fn main() -> anyhow::Result<()> {
         load_sierra_program_from_file(&args.path)?;
 
     let mut stats_with_path = args.stats.map(|path| (Statistics::default(), path));
-    let stats = stats_with_path.as_mut().map(|v| &mut v.0);
+    let mut stats = stats_with_path.as_mut().map(|v| &mut v.0);
 
     // The caller loads the library. Loading it here has no use.
-    AotContractExecutor::compile_into(
-        &sierra_program,
-        &contract_class.entry_points_by_type,
-        sierra_version,
-        args.output.clone(),
-        args.opt_level.into(),
-        stats,
-    )
-    .context("Error compiling Sierra program.")?
-    .with_context(|| format!("Failed to take lock on path {}", args.output.display()))?;
+    let vm_resources = if args.vm_resources {
+        match VmResourceTable::from_contract_class(&contract_class) {
+            Ok(table) => Some(table),
+            Err(error) => {
+                eprintln!("No VM resource counters: {error}.");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let compile = |vm_resources, stats: Option<&mut Statistics>| {
+        AotContractExecutor::compile_into_with_vm_resources(
+            &sierra_program,
+            &contract_class.entry_points_by_type,
+            sierra_version,
+            args.output.clone(),
+            args.opt_level.into(),
+            stats,
+            vm_resources,
+        )
+    };
+    let result = match compile(vm_resources, stats.as_deref_mut()) {
+        // A libfunc has a cost that no rule selects. Compile the contract with no counters.
+        Err(cairo_native::error::Error::VmResources(error)) => {
+            eprintln!("No VM resource counters: {error}.");
+            if let Some(stats) = stats.as_deref_mut() {
+                *stats = Statistics::default();
+            }
+            compile(None, stats)
+        }
+        result => result,
+    };
+    result
+        .context("Error compiling Sierra program.")?
+        .with_context(|| format!("Failed to take lock on path {}", args.output.display()))?;
 
     if let Some((stats, path)) = stats_with_path {
         fs::write(path.with_extension("json"), serde_json::to_string(&stats)?)?;
